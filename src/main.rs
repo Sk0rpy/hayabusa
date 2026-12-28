@@ -2392,7 +2392,7 @@ Any hostnames added to the critical_systems.txt file will have all alerts above 
                         (evtx_file, time_filter, target_event_ids, stored_static),
                         &stored_static_arc,
                         detection,
-                        timeline.to_owned(),
+                        timeline,
                         &mut output_writer,
                         &mut result_state,
                     )
@@ -2401,7 +2401,7 @@ Any hostnames added to the critical_systems.txt file will have all alerts above 
                         (evtx_file, time_filter, target_event_ids, stored_static),
                         &stored_static_arc,
                         detection,
-                        timeline.to_owned(),
+                        timeline,
                         &mut output_writer,
                         &mut result_state,
                     )
