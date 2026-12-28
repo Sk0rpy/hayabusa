@@ -739,6 +739,68 @@ pub fn check_setting_path(base_path: &Path, path: &str, ignore_err: bool) -> Opt
     }
 }
 
+fn update_destination_permissions(path: &Path) -> io::Result<Option<fs::Permissions>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "update destination cannot be a symbolic link",
+        )),
+        Ok(metadata) if !metadata.is_file() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "update destination must be a regular file",
+        )),
+        Ok(metadata) => Ok(Some(metadata.permissions())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Resolves an updater output against its canonical parent and rejects links or non-file targets.
+/// The returned path stays in the same directory as the selected encoded-rule distribution.
+pub fn validate_update_destination(path: &Path) -> io::Result<PathBuf> {
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "update destination must include a file name",
+        )
+    })?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let destination = fs::canonicalize(parent)?.join(file_name);
+    update_destination_permissions(&destination)?;
+    Ok(destination)
+}
+
+/// Replaces an updater file without opening the destination for writing. The temporary file is
+/// created exclusively beside the destination, and `persist` atomically replaces the directory
+/// entry rather than following it if an attacker races a link into place.
+pub fn replace_file_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let destination = validate_update_destination(path)?;
+    let permissions = update_destination_permissions(&destination)?;
+    let parent = destination.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "update destination must have a parent directory",
+        )
+    })?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(contents)?;
+    if let Some(permissions) = permissions {
+        temporary.as_file().set_permissions(permissions)?;
+    }
+    temporary.as_file().sync_all()?;
+
+    // Recheck after writing the temporary file. A later link swap is still safe because the
+    // atomic replacement changes this directory entry and never opens its target.
+    update_destination_permissions(&destination)?;
+    temporary
+        .persist(&destination)
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
 /// Function to verify the location of rule config files.
 pub fn check_rule_config(config_path: &PathBuf) -> Result<(), String> {
     // Rule config files that must be present.
@@ -1053,7 +1115,10 @@ mod tests {
     use regex::Regex;
     use serde_json::Value;
 
-    use super::{output_duration, output_profile_name};
+    use super::{
+        output_duration, output_profile_name, replace_file_atomically,
+        validate_update_destination,
+    };
     use crate::detections::field_data_map::FieldDataMapKey;
     use crate::{
         detections::{
